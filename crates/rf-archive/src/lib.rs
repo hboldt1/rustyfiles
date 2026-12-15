@@ -545,12 +545,17 @@ pub fn named_dir(archive: &Path, into: &Path) -> PathBuf {
 /// A device name of Windows (CON, NUL, COM1… with or without an extension) can't be a file:
 /// written as is it vanishes (NUL) or fails. Such a member is kept as `NUL_.txt`.
 fn windows_safe(comp: &str) -> String {
+    // sanitize already rejects NUL, drive prefixes and alternate data streams.
+    #[cfg(windows)]
+    let comp = comp.replace(|c: char| c < ' ' || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'), "_");
+    #[cfg(not(windows))]
+    let comp = comp.to_owned();
     let base = comp.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
     let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
         || ((base.starts_with("COM") || base.starts_with("LPT")) && base.len() == 4 && matches!(base.as_bytes()[3], b'1'..=b'9'))
         || ((base.starts_with("COM") || base.starts_with("LPT")) && ["¹", "²", "³"].iter().any(|s| base[3..] == **s));
     if !reserved {
-        return comp.to_string();
+        return comp;
     }
     match comp.find('.') {
         Some(i) => format!("{}_{}", &comp[..i], &comp[i..]),
@@ -2393,6 +2398,31 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn zip_with_invalid_windows_characters_extracts() {
+        let out = tmp("windows-names");
+        let arch = out.join("names.zip");
+        let dest = out.join("dest");
+        let mut zw = zip::ZipWriter::new(File::create(&arch).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("tea?/\"Matt\" | Mix.mp3", opts).unwrap();
+        zw.write_all(b"first").unwrap();
+        zw.start_file("tea?/Stereo *it.mp3", opts).unwrap();
+        zw.write_all(b"second").unwrap();
+        drop(zw.finish().unwrap());
+        assert!(own_zip(&arch, &Options::default()).is_some());
+        extract(&arch, &dest, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(fs::read(dest.join("tea_/_Matt_ _ Mix.mp3")).unwrap(), b"first");
+        assert_eq!(fs::read(dest.join("tea_/Stereo _it.mp3")).unwrap(), b"second");
+
+        let selected = out.join("selected");
+        let opts = Options { only: vec!["tea?/Stereo *it.mp3".into()], ..Default::default() };
+        extract_with(&arch, &selected, &opts, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(fs::read(selected.join("tea_/Stereo _it.mp3")).unwrap(), b"second");
+        assert!(!selected.join("tea_/_Matt_ _ Mix.mp3").exists());
+    }
 
     #[test]
     fn device_names_keep_their_data() {
